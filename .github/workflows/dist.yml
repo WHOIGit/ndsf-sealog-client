@@ -1,0 +1,129 @@
+name: Distribution Tarball
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dist-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  dist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          check-latest: true
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Package distribution tarball
+        run: |
+          STAGE_DIR="$(mktemp -d)"
+          PKG_DIR="${STAGE_DIR}/ndsf-sealog-client"
+          cp -a build "${PKG_DIR}"
+
+          test -n "$(find "${PKG_DIR}" -type f -name '*.map' -print -quit)"
+          test -f "${PKG_DIR}/config/client_config.js.dist"
+          test -f "${PKG_DIR}/config/map_tilelayers.js.dist"
+
+          ARCHIVE="ndsf-sealog-client-dist.tar.gz"
+          tar -C "${STAGE_DIR}" \
+            --sort=name \
+            --owner=0 \
+            --group=0 \
+            --numeric-owner \
+            -czf "${ARCHIVE}" \
+            ndsf-sealog-client
+          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          rm -rf "${STAGE_DIR}"
+
+      - name: Upload distribution artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ndsf-sealog-client-dist
+          path: |
+            ndsf-sealog-client-dist.tar.gz
+            ndsf-sealog-client-dist.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ARCHIVE="ndsf-sealog-client-dist.tar.gz"
+
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            TAG="main-latest"
+            SHORT_SHA="${GITHUB_SHA::7}"
+            NOTES="Rolling distribution build from \`main\` (${GITHUB_SHA})."
+
+            git tag -f "${TAG}" "${GITHUB_SHA}"
+            git push origin "refs/tags/${TAG}" --force
+
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release edit "${TAG}" \
+                --title "Rolling main (${SHORT_SHA})" \
+                --notes "${NOTES}" \
+                --prerelease \
+                --target "${GITHUB_SHA}"
+              gh release upload "${TAG}" \
+                "${ARCHIVE}" \
+                "${ARCHIVE}.sha256" \
+                --clobber
+            else
+              gh release create "${TAG}" \
+                "${ARCHIVE}" \
+                "${ARCHIVE}.sha256" \
+                --title "Rolling main (${SHORT_SHA})" \
+                --notes "${NOTES}" \
+                --prerelease \
+                --verify-tag
+            fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PRERELEASE_ARGS=()
+            if [[ "${TAG}" == *-* ]]; then
+              PRERELEASE_ARGS+=(--prerelease)
+            fi
+
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" \
+                "${ARCHIVE}" \
+                "${ARCHIVE}.sha256" \
+                --clobber
+            else
+              gh release create "${TAG}" \
+                "${ARCHIVE}" \
+                "${ARCHIVE}.sha256" \
+                --title "${TAG}" \
+                --generate-notes \
+                --verify-tag \
+                "${PRERELEASE_ARGS[@]}"
+            fi
+          fi
